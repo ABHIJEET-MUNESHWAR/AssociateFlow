@@ -1,0 +1,53 @@
+name: CI
+on:
+  push: { branches: [main] }
+  pull_request: { branches: [main] }
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true }
+      - run: uv venv --python ${{ matrix.python }}
+      - run: uv pip install -e ".[dev]"
+      - run: uv run ruff check .
+      - run: uv run pytest -q --cov=associateflow --cov-report=term-missing
+      - name: An unapproved matter must suspend, not complete
+        run: |
+          set +e
+          uv run associateflow run > run.txt 2>&1
+          test $? -eq 2 || { cat run.txt; echo "expected exit 2 (awaiting a human)"; exit 1; }
+          grep -q SUSPENDED run.txt
+      - name: An approved matter produces a real tracked-changes docx
+        run: |
+          set -euo pipefail
+          uv run associateflow run --approve --out redline.docx
+          uv run python scripts/verify_redline.py redline.docx
+      - name: An unsourced citation must fail and compensate
+        run: |
+          set +e
+          uv run associateflow run --approve --unsourced > bad.txt 2>&1
+          test $? -eq 1 || { cat bad.txt; echo "expected exit 1"; exit 1; }
+          grep -q compensated bad.txt || { cat bad.txt; exit 1; }
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t associateflow:ci .
+      - name: Boot and exercise the image
+        run: |
+          set -euo pipefail
+          docker run -d --name af -p 8200:8200 associateflow:ci
+          for _ in $(seq 1 30); do curl -sf localhost:8200/healthz >/dev/null && break; sleep 2; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8200/v1/matters/demo)" = "202"
+          curl -sf localhost:8200/v1/matters/demo/redline -o out.docx
+          test "$(head -c2 out.docx)" = "PK"
+          test "$(docker exec af id -u)" = "10001"
+      - if: always()
+        run: docker rm -f af || true
